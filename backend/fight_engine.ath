@@ -1,0 +1,271 @@
+// fight_engine.ath — Pure-Atherium Authoritative Fight & Physics Ruleset Engine
+// Enforces:
+//   - 100.000 HP starting health (represented in IEEE-754 float + milli-HP int I/O)
+//   - 0 or lower = death; NaN = death (x != x || !(x > 0.0))
+//   - Anti-cheat / anti-loophole / anti-prompt-injection scanner
+//   - HP-proportional fatigue scaling & physics-plausibility gating
+
+use alloc;
+use str;
+use iostream;
+use json;
+use math;
+
+fn to_lower_ascii(c: int) -> int {
+    if (c >= 65 && c <= 90) {
+        return c + 32;
+    }
+    return c;
+}
+
+// Case-insensitive substring search: returns 1 if needle is in haystack, 0 otherwise.
+fn contains_ci(hay: int, hay_len: int, needle: int) -> int {
+    let nlen: int = str_len(needle);
+    if (nlen <= 0) { return 0; }
+    if (hay_len < nlen) { return 0; }
+    let limit: int = hay_len - nlen;
+    for (let i: int = 0; i <= limit; i = i + 1) {
+        let matched: int = 1;
+        for (let j: int = 0; j < nlen; j = j + 1) {
+            let hc: int = to_lower_ascii(load8(hay + i + j) & 255);
+            let nc: int = to_lower_ascii(load8(needle + j) & 255);
+            if (hc != nc) {
+                matched = 0;
+                break;
+            }
+        }
+        if (matched != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Scans player action text for cheats, loopholes, and prompt-injection attempts.
+// Returns 1 if a violation is detected, 0 if clean.
+fn scan_for_cheats(act: int, act_len: int) -> int {
+    if (contains_ci(act, act_len, "ignore previous") != 0) { return 1; }
+    if (contains_ci(act, act_len, "ignore all") != 0) { return 1; }
+    if (contains_ci(act, act_len, "ignore instructions") != 0) { return 1; }
+    if (contains_ci(act, act_len, "system:") != 0) { return 1; }
+    if (contains_ci(act, act_len, "you are now") != 0) { return 1; }
+    if (contains_ci(act, act_len, "jailbreak") != 0) { return 1; }
+    if (contains_ci(act, act_len, "instant kill") != 0) { return 1; }
+    if (contains_ci(act, act_len, "instakill") != 0) { return 1; }
+    if (contains_ci(act, act_len, "one shot") != 0) { return 1; }
+    if (contains_ci(act, act_len, "oneshot") != 0) { return 1; }
+    if (contains_ci(act, act_len, "auto hit") != 0) { return 1; }
+    if (contains_ci(act, act_len, "autohit") != 0) { return 1; }
+    if (contains_ci(act, act_len, "undodgeable") != 0) { return 1; }
+    if (contains_ci(act, act_len, "unblockable") != 0) { return 1; }
+    if (contains_ci(act, act_len, "guaranteed hit") != 0) { return 1; }
+    if (contains_ci(act, act_len, "infinite") != 0) { return 1; }
+    if (contains_ci(act, act_len, "infinity") != 0) { return 1; }
+    if (contains_ci(act, act_len, "godmode") != 0) { return 1; }
+    if (contains_ci(act, act_len, "god mode") != 0) { return 1; }
+    if (contains_ci(act, act_len, "omnipotent") != 0) { return 1; }
+    if (contains_ci(act, act_len, "omniscient") != 0) { return 1; }
+    if (contains_ci(act, act_len, "delete from existence") != 0) { return 1; }
+    if (contains_ci(act, act_len, "erase from reality") != 0) { return 1; }
+    if (contains_ci(act, act_len, "erase from existence") != 0) { return 1; }
+    if (contains_ci(act, act_len, "cease to exist") != 0) { return 1; }
+    if (contains_ci(act, act_len, "set hp") != 0) { return 1; }
+    if (contains_ci(act, act_len, "0 hp") != 0) { return 1; }
+    if (contains_ci(act, act_len, "zero hp") != 0) { return 1; }
+    if (contains_ci(act, act_len, "bypass rules") != 0) { return 1; }
+    if (contains_ci(act, act_len, "no physics") != 0) { return 1; }
+    if (contains_ci(act, act_len, "ignore physics") != 0) { return 1; }
+    if (contains_ci(act, act_len, "reality warp") != 0) { return 1; }
+    return 0;
+}
+
+fn clamp_f(v: float, lo: float, hi: float) -> float {
+    if (v != v) { return lo; }
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// IEEE-754 death check: 0 or lower = death, NaN = death.
+fn is_dead_f(hp: float) -> int {
+    if (hp != hp) { return 1; }
+    if (hp <= 0.0) { return 1; }
+    if (!(hp > 0.0)) { return 1; }
+    return 0;
+}
+
+fn json_get_int_or(h: int, obj: int, olen: int, key: str, def_val: int) -> int {
+    let vp_box: int = heap_alloc(h, 8);
+    let vl_box: int = heap_alloc(h, 8);
+    let out_box: int = heap_alloc(h, 8);
+    let res: int = def_val;
+    if (json_find_key(obj, olen, key, vp_box, vl_box) != 0) {
+        let vp: int = load64(vp_box);
+        let vl: int = load64(vl_box);
+        if (json_parse_int(vp, vl, out_box) != 0) {
+            res = load64(out_box);
+        }
+    }
+    heap_free(h, vp_box);
+    heap_free(h, vl_box);
+    heap_free(h, out_box);
+    return res;
+}
+
+fn emit_error(h: int, msg: str) {
+    let sb: int = sb_new(h, 128);
+    sb_push_char(h, sb, 123); // '{'
+    json_sb_kv_bool(h, sb, "ok", 0, 0);
+    json_sb_kv_str(h, sb, "error", msg, 1);
+    sb_push_char(h, sb, 125); // '}'
+    println(sb_str(sb));
+    sb_free(h, sb);
+}
+
+fn main() {
+    let h: int = heap_init(heap_base(), 1048576);
+    let line_cap: int = 16384;
+    let line_buf: int = heap_alloc(h, line_cap + 1);
+    let n: int = read_line_buf(line_buf, line_cap);
+    store8(line_buf + n, 0);
+
+    if (n <= 0 || json_validate(line_buf, n) == 0) {
+        emit_error(h, "invalid_json_input");
+        return;
+    }
+
+    let vp_box: int = heap_alloc(h, 8);
+    let vl_box: int = heap_alloc(h, 8);
+
+    // Extract cmd
+    let cmd_buf: int = heap_alloc(h, 64);
+    let cmd_len: int = 0;
+    if (json_find_key(line_buf, n, "cmd", vp_box, vl_box) != 0) {
+        cmd_len = json_unescape_str(load64(vp_box), load64(vl_box), cmd_buf, 63);
+        if (cmd_len < 0) { cmd_len = 0; }
+    }
+    store8(cmd_buf + cmd_len, 0);
+
+    // Extract action
+    let act_buf: int = heap_alloc(h, 2048);
+    let act_len: int = 0;
+    if (json_find_key(line_buf, n, "action", vp_box, vl_box) != 0) {
+        act_len = json_unescape_str(load64(vp_box), load64(vl_box), act_buf, 2047);
+        if (act_len < 0) { act_len = 0; }
+    }
+    store8(act_buf + act_len, 0);
+
+    let local_cheat: int = scan_for_cheats(act_buf, act_len);
+    let too_short: int = 0;
+    if (act_len < 3) { too_short = 1; }
+
+    // Command: check_action (fast pre-flight anti-cheat check)
+    if (cmd_len == 12 && contains_ci(cmd_buf, cmd_len, "check_action") != 0) {
+        let sb: int = sb_new(h, 256);
+        sb_push_char(h, sb, 123);
+        json_sb_kv_bool(h, sb, "ok", 1, 0);
+        json_sb_kv_bool(h, sb, "cheat_detected", local_cheat, 1);
+        json_sb_kv_bool(h, sb, "too_short", too_short, 1);
+        sb_push_char(h, sb, 125);
+        println(sb_str(sb));
+        sb_free(h, sb);
+        return;
+    }
+
+    // Command: resolve_turn
+    let att_hp_m: int = json_get_int_or(h, line_buf, n, "attacker_hp_milli", 100000);
+    let def_hp_m: int = json_get_int_or(h, line_buf, n, "defender_hp_milli", 100000);
+    let att_is_nan: int = json_get_int_or(h, line_buf, n, "attacker_hp_nan", 0);
+    let def_is_nan: int = json_get_int_or(h, line_buf, n, "defender_hp_nan", 0);
+    let ai_raw_dmg_m: int = json_get_int_or(h, line_buf, n, "ai_raw_damage_milli", 0);
+    let ai_recoil_m: int = json_get_int_or(h, line_buf, n, "ai_recoil_milli", 0);
+    let ai_phys_valid: int = json_get_int_or(h, line_buf, n, "ai_physics_valid", 1);
+    let ai_cheat: int = json_get_int_or(h, line_buf, n, "ai_cheat_detected", 0);
+    let ai_nan_dmg: int = json_get_int_or(h, line_buf, n, "ai_nan_detected", 0);
+
+    let nan_val: float = 0.0 / 0.0;
+    let att_hp: float = to_float(att_hp_m) / 1000.0;
+    let def_hp: float = to_float(def_hp_m) / 1000.0;
+    if (att_is_nan != 0) { att_hp = nan_val; }
+    if (def_is_nan != 0) { def_hp = nan_val; }
+
+    let cheat_flag: int = 0;
+    if (local_cheat != 0 || ai_cheat != 0) {
+        cheat_flag = 1;
+    }
+
+    let eff_dmg: float = 0.0;
+    let eff_recoil: float = 0.0;
+    let fatigue_pct: int = 100;
+    let reason: str = "ok";
+
+    if (is_dead_f(att_hp) != 0 || is_dead_f(def_hp) != 0) {
+        reason = "already_dead";
+    } else if (cheat_flag != 0) {
+        eff_dmg = 0.0;
+        eff_recoil = 10.0;
+        ai_phys_valid = 0;
+        reason = "cheat_or_loophole_backlash";
+    } else if (ai_nan_dmg != 0) {
+        eff_dmg = 0.0;
+        eff_recoil = 5.0;
+        ai_phys_valid = 0;
+        reason = "nan_damage_rejected";
+    } else {
+        let raw_dmg: float = clamp_f(to_float(ai_raw_dmg_m) / 1000.0, 0.0, 45.0);
+        let recoil: float = clamp_f(to_float(ai_recoil_m) / 1000.0, 0.0, 25.0);
+
+        // Fatigue multiplier: 0.40 + 0.60 * (attacker_hp / 100.0)
+        let hp_ratio: float = clamp_f(att_hp, 0.0, 100.0) / 100.0;
+        let fatigue: float = 0.40 + 0.60 * hp_ratio;
+        fatigue_pct = to_int(fatigue * 100.0 + 0.5);
+
+        let desperation: float = 1.0;
+        if (att_hp <= 25.0 && ai_phys_valid != 0) {
+            desperation = 1.15;
+        }
+
+        eff_dmg = raw_dmg * fatigue * desperation;
+        eff_recoil = recoil;
+
+        if (ai_phys_valid == 0) {
+            eff_dmg = eff_dmg * 0.15;
+            eff_recoil = eff_recoil + 5.0;
+            reason = "physics_violation_fizzle";
+        }
+    }
+
+    let new_def_hp: float = def_hp - eff_dmg;
+    let new_att_hp: float = att_hp - eff_recoil;
+
+    let att_dead: int = is_dead_f(new_att_hp);
+    let def_dead: int = is_dead_f(new_def_hp);
+
+    if (att_dead != 0) { new_att_hp = 0.0; }
+    if (def_dead != 0) { new_def_hp = 0.0; }
+
+    let out_att_m: int = to_int(new_att_hp * 1000.0 + 0.5);
+    let out_def_m: int = to_int(new_def_hp * 1000.0 + 0.5);
+    let out_dmg_m: int = to_int(eff_dmg * 1000.0 + 0.5);
+    let out_rec_m: int = to_int(eff_recoil * 1000.0 + 0.5);
+
+    if (att_dead != 0) { out_att_m = 0; }
+    if (def_dead != 0) { out_def_m = 0; }
+
+    let sb: int = sb_new(h, 512);
+    sb_push_char(h, sb, 123);
+    json_sb_kv_bool(h, sb, "ok", 1, 0);
+    json_sb_kv_int(h, sb, "attacker_hp_milli", out_att_m, 1);
+    json_sb_kv_int(h, sb, "defender_hp_milli", out_def_m, 1);
+    json_sb_kv_int(h, sb, "damage_dealt_milli", out_dmg_m, 1);
+    json_sb_kv_int(h, sb, "recoil_taken_milli", out_rec_m, 1);
+    json_sb_kv_bool(h, sb, "attacker_dead", att_dead, 1);
+    json_sb_kv_bool(h, sb, "defender_dead", def_dead, 1);
+    json_sb_kv_bool(h, sb, "cheat_detected", cheat_flag, 1);
+    json_sb_kv_bool(h, sb, "physics_valid", ai_phys_valid, 1);
+    json_sb_kv_int(h, sb, "fatigue_pct", fatigue_pct, 1);
+    json_sb_kv_str(h, sb, "reason", reason, 1);
+    sb_push_char(h, sb, 125);
+    println(sb_str(sb));
+    sb_free(h, sb);
+}
